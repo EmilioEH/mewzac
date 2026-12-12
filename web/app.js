@@ -151,6 +151,7 @@ function syncButtons() {
 }
 
 keys.forEach((el, i) => {
+  el.addEventListener('contextmenu', (e) => e.preventDefault()) // a long press on a phone holds the note
   el.addEventListener('pointerdown', (e) => {
     e.preventDefault()
     el.setPointerCapture(e.pointerId)
@@ -208,7 +209,7 @@ for (const k of knobs) {
       turn(k, n)
     }
   })
-  for (const ev of ['pointerup', 'pointercancel']) k.el.addEventListener(ev, () => (drag = null))
+  for (const ev of ['pointerup', 'pointercancel', 'lostpointercapture']) k.el.addEventListener(ev, () => (drag = null))
   k.el.addEventListener(
     'wheel',
     (e) => {
@@ -276,6 +277,7 @@ const KEY_CAP = { Comma: ',', Period: '.', Slash: '/', Semicolon: ';' }
 for (const [k, n] of Object.entries(TRACKER)) keys[n].textContent += (keys[n].textContent ? ' ' : '') + (KEY_CAP[k] || k)
 function onKey(e, down) {
   const m = KEYMAP[e.code]
+  if (!down && heldKeys.delete('k' + e.code)) return syncKeys() // a key that is down always comes up
   if (!m || e.metaKey || e.ctrlKey || e.altKey || $('tab-emulator').hidden) return
   if (e.target.closest && e.target.closest('input, select, textarea, [role=slider]')) return
   e.preventDefault()
@@ -286,17 +288,28 @@ function onKey(e, down) {
 }
 addEventListener('keydown', (e) => onKey(e, true))
 addEventListener('keyup', (e) => onKey(e, false))
-addEventListener('blur', () => {
+function releaseAll() {
   heldKeys.clear()
   heldBtns.clear()
   syncKeys()
   syncButtons()
+}
+addEventListener('blur', releaseAll)
+// a phone: switching apps or folding it hides the page without a blur, and the browser can stop the sound.
+// Let go of what was held, and start the sound again when the page comes back or is touched
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'hidden') releaseAll()
+  else resumeAudio()
 })
+for (const ev of ['pointerdown', 'keydown']) addEventListener(ev, () => resumeAudio(), true)
 
 // ---------------------------------------------------------------- the emulator
 const ctx2d = $('screen').getContext('2d')
 const img = ctx2d.createImageData(240, 240)
 let audioCtx = null
+function resumeAudio() {
+  if (audioCtx && node && audioCtx.state !== 'running' && audioCtx.state !== 'closed') audioCtx.resume().catch(() => {})
+}
 
 function say(text, err) {
   const c = $('console')
@@ -377,6 +390,8 @@ $('power').addEventListener('click', async () => {
     await reload()
   } catch (err) {
     say(`could not start: ${err.message}`, true)
+    if (audioCtx) audioCtx.close().catch(() => {}) // (browsers allow only a few: don't leave this one open)
+    audioCtx = node = null
     $('power').disabled = false
   }
 })

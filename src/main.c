@@ -80,6 +80,7 @@ static int ntakes;
 static int16_t held_ev[KEY_COUNT];
 static uint8_t held_trk[KEY_COUNT], held_note[KEY_COUNT];
 static uint32_t held_at[KEY_COUNT];
+static uint16_t held_wraps[KEY_COUNT];
 static uint8_t lane_dirty = 0xF;
 
 static void take_begin(void) {
@@ -96,8 +97,21 @@ static void take_begin(void) {
   ntakes++;
 }
 
-static uint32_t now_q8(void) { /* the playhead in 1/256 ticks */
-  return (uint32_t)eng_pos * 256u + eng_frac;
+/* the playhead in 1/256 ticks, and the passes of the loop so far. audio() can come in between the reads, so
+ * read until they agree. Before the engine has taken PLAY, it is about to start: at 0, on the next pass */
+static uint32_t now_q8(uint16_t *wraps) {
+  uint16_t pos, w;
+  uint8_t frac;
+  if (!eng_play) {
+    *wraps = (uint16_t)(eng_wraps + 1);
+    return 0;
+  }
+  do {
+    pos = eng_pos, w = eng_wraps, frac = eng_frac;
+    BARRIER();
+  } while (pos != eng_pos || w != eng_wraps);
+  *wraps = w;
+  return (uint32_t)pos * 256u + frac;
 }
 
 static void record_on(int k, uint8_t note) {
@@ -106,21 +120,31 @@ static void record_on(int k, uint8_t note) {
   if (t->count >= MAX_EV) {
     return;
   }
-  uint32_t L = loop_len(), now = now_q8(), pos = eng_pos, q = pos;
-  int ahead = 0;
+  uint16_t wraps;
+  uint32_t L = loop_len(), now = now_q8(&wraps), pos = now >> 8, q = pos;
+  int ahead = !eng_play; /* (not started yet: the first tick, at 0, would play it again) */
   if (song.quant) {
     q = (now + STEP * 128u) / (STEP * 256u) * STEP;
     if (q >= L) {
       q -= L;
     }
-    ahead = q != pos && (q > pos || q == 0);
+    ahead = ahead || (q != pos && (q > pos || q == 0));
+  }
+  for (int i = 0; i < t->count; i++) { /* already there (pressed on this step in another pass): don't stack it */
+    event_t *o = &song.ev[cur][i];
+    if (o->tick == q && o->note == note && o->len) {
+      if (ahead) {
+        o->vel |= 0x80;
+      }
+      return;
+    }
   }
   event_t *e = &song.ev[cur][t->count];
   e->tick = (uint16_t)q, e->note = note, e->vel = (uint8_t)(100 | (ahead ? 0x80 : 0));
   e->len = cur == T_DRUMS ? 1 : 0;
   BARRIER();
   if (cur != T_DRUMS) {
-    held_ev[k] = (int16_t)t->count, held_at[k] = now;
+    held_ev[k] = (int16_t)t->count, held_at[k] = now, held_wraps[k] = wraps;
   }
   t->count++;
   lane_dirty |= 1u << cur;
@@ -131,7 +155,10 @@ static void record_off(int k) {
     return;
   }
   int tr = held_trk[k];
-  uint32_t L = loop_len() * 256u, d = (now_q8() + L - held_at[k]) % L;
+  uint16_t wraps;
+  uint32_t L = loop_len() * 256u, now = now_q8(&wraps);
+  uint32_t passes = (uint16_t)(wraps - held_wraps[k]); /* held across the loop's end: count the whole time */
+  uint32_t d = passes > 8 ? L : passes * L + now - held_at[k];
   uint32_t len = d >> 8;
   len = len < 2 ? 2 : len >= L / 256u ? L / 256u - 1 : len;
   if (held_ev[k] < song.trk[tr].count) {
@@ -403,7 +430,8 @@ void loop(void) {
     }
   }
 
-  /* MIDI in plays the selected track too */
+  /* MIDI in plays the selected track too. A note ends on the track it started on */
+  static uint8_t midi_trk[128]; /* the track + 1 a note is held on, 0: not held */
   uint8_t st, d1, d2;
   while (midi_read(&st, &d1, &d2)) {
     int rel = d1 - 53, oct = rel >= 0 ? rel / 12 : -((11 - rel) / 12);
@@ -414,9 +442,14 @@ void loop(void) {
       continue;
     }
     if ((st & 0xF0) == 0x90 && d2) {
+      if (midi_trk[d1 & 127]) {
+        engine_cmd(CMD_OFF, (uint8_t)(midi_trk[d1 & 127] - 1), pack_note(k, oct), 0);
+      }
+      midi_trk[d1 & 127] = (uint8_t)(cur + 1);
       engine_cmd(CMD_ON, cur, pack_note(k, oct), d2);
-    } else if ((st & 0xF0) == 0x80 || (st & 0xF0) == 0x90) {
-      engine_cmd(CMD_OFF, cur, pack_note(k, oct), 0);
+    } else if (((st & 0xF0) == 0x80 || (st & 0xF0) == 0x90) && midi_trk[d1 & 127]) {
+      engine_cmd(CMD_OFF, (uint8_t)(midi_trk[d1 & 127] - 1), pack_note(k, oct), 0);
+      midi_trk[d1 & 127] = 0;
     }
   }
 
