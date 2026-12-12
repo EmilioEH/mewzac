@@ -199,6 +199,9 @@ static void voice_start(int v, int track, int pitch, uint8_t note, uint8_t vel, 
   const patch_t *p = &PATCH[track][song.trk[track].sound % NSOUND];
   voice_t *x = &vc[v];
   int legato = p->glide && x->on == 1 && x->track == track;
+  if (x->on == 1) { /* a voice taken while it sounds (stolen, or a glide): end its note over MIDI too */
+    midi_send((uint8_t)(0x80 | x->track), x->pitch, 0);
+  }
   x->target = note_inc(pitch);
   if (!legato) {
     x->inc = x->target;
@@ -333,20 +336,17 @@ static void tick(void) {
     click_amp = 65536, click_ph = 0, click_inc = note_inc(pos == 0 ? 96 : 89);
   }
   for (int t = 0; t < TRACKS; t++) {
-    if (song.trk[t].mute) {
-      continue;
-    }
     uint16_t n = song.trk[t].count;
     event_t *e = song.ev[t];
     for (uint16_t i = 0; i < n && i < MAX_EV; i++) {
       if (e[i].tick != pos) {
         continue;
       }
-      if (e[i].vel & 0x80) {
+      if (e[i].vel & 0x80) { /* (cleared on a muted track too, or the note is skipped once after unmuting) */
         e[i].vel &= 0x7F;
         continue;
       }
-      if (e[i].len) {
+      if (e[i].len && !song.trk[t].mute) {
         note_on(t, e[i].note, e[i].vel, 1, e[i].len);
       }
     }
@@ -372,6 +372,11 @@ static void commands(void) {
       case CMD_STOP:
         eng_play = 0;
         track_off(-1, 1);
+        for (int tr = 0; tr < TRACKS; tr++) { /* a skip the playhead did not reach: play the note next time */
+          for (uint16_t i = 0; i < song.trk[tr].count && i < MAX_EV; i++) {
+            song.ev[tr][i].vel &= 0x7F;
+          }
+        }
         break;
       case CMD_TRACK_OFF:
         track_off(t, 1);
@@ -407,7 +412,7 @@ static void voice_control(voice_t *x) {
 }
 
 /* ---- the sound */
-static void render_voice(voice_t *x, int32_t *L, int32_t *R, int32_t *send, uint32_t n, int32_t lfo) {
+static void render_voice(voice_t *x, int32_t *L, int32_t *R, int32_t *send, uint32_t n, uint32_t lfo) {
   const patch_t *p = &PATCH[x->track][song.trk[x->track].sound % NSOUND];
   const uint8_t *kn = song.trk[x->track].knob;
   int32_t a0 = x->amp;
@@ -425,7 +430,7 @@ static void render_voice(voice_t *x, int32_t *L, int32_t *R, int32_t *send, uint
   int filt = c8 < (114 << 8) || res > 0;
   uint32_t inc = x->inc;
   if (p->vib) {
-    int32_t d = ((int32_t)(inc >> 12) * (sine((uint32_t)lfo) >> 7)) >> 8; /* +-inc/4096 */
+    int32_t d = ((int32_t)(inc >> 12) * (sine(lfo) >> 7)) >> 8; /* +-inc/4096 */
     inc += (uint32_t)(d * p->vib * 5 / 2);
   }
   uint32_t inc2 = inc + (inc >> 7), inc3 = inc >> 1;
@@ -559,7 +564,7 @@ static int32_t soft(int32_t x) { /* a gentle limiter: nothing gets loud enough t
 }
 
 void audio(int32_t *out, uint32_t frames) {
-  static int32_t lfo;
+  static uint32_t lfo;
   static uint32_t crush_hold;
   static int32_t crush_l, crush_r;
   commands();
@@ -579,7 +584,7 @@ void audio(int32_t *out, uint32_t frames) {
         tick();
       }
     }
-    lfo += 8571000 * 2;
+    lfo += 8571000u * 2u;
     int32_t L[CHUNK] = {0}, R[CHUNK] = {0}, S[CHUNK] = {0}, DL[CHUNK] = {0}, DR[CHUNK] = {0};
     for (int v = 0; v < NV; v++) {
       if (vc[v].on) {
